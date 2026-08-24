@@ -1,0 +1,25 @@
+clamp_info:
+  clamp_activation_value: 8
+  clamp_bias_value: null
+  clamp_factor_value: 7
+  clamp_weight_value: null
+device: cuda
+dtype: torch.float32
+mix_parts: []
+open_quant: true
+platform: arcs
+quant_info:
+  a_calibrate_name: top_10
+  a_strategy: RANGE_MEAN
+  activate_bits: 8
+  activation_type: none
+  bias_bits: 32
+  is_perchannel: false
+  is_symmetry: true
+  qat_method: MOM
+  round_mode: floor_add
+  w_calibrate_name: abs_max
+  w_strategy: RANGE_MEAN
+  weight_bits: 8
+quant_method: NATIVE
+seed: 42
