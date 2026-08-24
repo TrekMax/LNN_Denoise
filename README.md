@@ -104,6 +104,8 @@ python -c \
 
 ## 5. 数据格式与准备
 
+### 5.1 训练特征文件
+
 每帧由 65 个连续 little-endian `float32` 组成：
 
 | 索引 | 维度 | 含义 |
@@ -121,6 +123,105 @@ DENOISE_SOURCE_DATA=path/to/training.f32 make import-data
 导入脚本会校验文件长度、有限数值、帧数和 SHA-256。数据及来源记录默认不进入 Git。
 
 当前用于初始训练的文件只有 1,000 帧。若按 10 ms 帧移估算约为 10 秒，只适合流水线打通和初始一致性验证，不足以训练产品级降噪模型。
+
+### 5.2 完整链路音频准备
+
+#### 音频角色
+
+一个标准降噪测试用例建议保留以下音频：
+
+| 文件 | 含义 | 用途 |
+|---|---|---|
+| `clean.wav` | 混音前的原始纯净语音 | 降噪效果的标准答案，用于 PESQ、STOI、SI-SDR 等指标 |
+| `noise.wav` | 单独录制或准备的噪声 | 按目标 SNR 与纯净语音混合 |
+| `mix.wav` | `clean.wav` 与 `noise.wav` 的带噪混合结果 | 作为降噪链路的实际输入 |
+| `output_denoised.wav` | 模型对 `mix.wav` 的输出 | 与 `mix.wav` 试听对比，并与 `clean.wav` 计算客观指标 |
+| `reference.wav` | 实板或另一个已知运行时对同一 `mix.wav` 的输出 | 检查 PC/实板或两种运行时的一致性，**不能代替 `clean.wav`** |
+
+`clean.wav` 必须来自混音前保留的纯净录音。不应将另一种降噪算法的输出当作 clean 真值，否则该算法的过抑制和伪影会被当作正确答案。
+
+#### 格式要求
+
+`make audio-e2e` 的输入及可选参考输出必须满足：
+
+- 48,000 Hz 采样率；
+- 单声道；
+- 16-bit little-endian PCM WAV；
+- `clean.wav`、`mix.wav` 和待比较输出必须具有相同的起点和样本数；
+- 不应在某一路上单独增加静音、裁剪或重采样延迟。
+
+可用 FFmpeg 将源音频统一为所需格式：
+
+```bash
+ffmpeg -i source_clean.wav -ar 48000 -ac 1 -c:a pcm_s16le clean.wav
+ffmpeg -i source_noise.wav -ar 48000 -ac 1 -c:a pcm_s16le noise.wav
+```
+
+转换后应检查实际格式：
+
+```bash
+ffprobe -v error -show_entries \
+  stream=codec_name,sample_rate,channels,sample_fmt,duration \
+  -of default=noprint_wrappers=1 clean.wav
+```
+
+#### 生成带噪输入
+
+功能链路调试可使用 FFmpeg 生成固定噪声增益的 `mix.wav`：
+
+```bash
+ffmpeg -i clean.wav -i noise.wav \
+  -filter_complex \
+  "[1:a]volume=0.25[noise];[0:a][noise]amix=inputs=2:duration=first:normalize=0[mix]" \
+  -map "[mix]" -ar 48000 -ac 1 -c:a pcm_s16le mix.wav
+```
+
+`volume=0.25` 仅表示线性噪声增益，不等同于严格的目标 SNR。用于训练或产品效果验收时，应使用能分别计算 clean/noise 有效 RMS 的混音工具，按目标 SNR 缩放噪声，并记录：
+
+- clean 和 noise 的来源标识；
+- 目标 SNR 及实测 SNR；
+- clean/noise 增益；
+- 裁剪起点、样本数和随机种子；
+- 是否出现削波；
+- 生成脚本版本和文件 SHA-256。
+
+混音后应确认峰值没有超过 PCM16 范围。如果出现削波，应同比降低 clean/noise 总增益后重新混音，不要只对 `mix.wav` 做限幅或归一化，否则会改变与 clean 真值的线性关系。
+
+#### 建议目录结构
+
+每个测试用例建议独立存放：
+
+```text
+audio_eval/
+└── case_001/
+    ├── clean.wav
+    ├── noise.wav
+    ├── mix.wav
+    └── metadata.json
+```
+
+`metadata.json` 示例：
+
+```json
+{
+  "case_id": "case_001",
+  "sample_rate_hz": 48000,
+  "samples": 480000,
+  "target_snr_db": 5.0,
+  "clean_gain": 0.5,
+  "noise_gain": 0.12,
+  "random_seed": 42
+}
+```
+
+#### 验收能力边界
+
+| 已准备音频 | 可执行的验收 |
+|---|---|
+| 仅 `mix.wav` | 完整链路执行、可播放性、无 NaN/Inf、削波、音量变化、频谱变化和主观试听 |
+| `mix.wav` + `reference.wav` | 在上述项目上增加 PC/实板或两种运行时一致性；不能计算降噪真实质量 |
+| `mix.wav` + 严格对齐的 `clean.wav` | 可增加 PESQ、STOI、SI-SDR 等客观效果评估 |
+| `clean.wav` + `noise.wav` + `mix.wav` | 可回溯混音条件、按噪声类型和 SNR 分桶分析，适合作为正式验收数据 |
 
 ## 6. 训练流程
 
