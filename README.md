@@ -9,6 +9,8 @@
 - ARCS 平台量化 ONNX 导出；
 - Thinker `tpacker` 模型打包；
 - x86 `libthinker.so` 本地推理；
+- WAV → DSP 特征 → Thinker → DSP 重建 → WAV 完整链路测试；
+- 可直接试听的输入、输出、已知参考音频与波形/频谱对比；
 - 浮点、QAT 和 Thinker 三端精度一致性验收。
 
 它不是端到端波形降噪网络。完整系统仍采用 RNNoise 风格的 DSP 前后处理：从 PCM 中提取 42 维特征，网络估计 22 个 Bark 频带增益，再由运行时执行 Sigmoid、频带插值、Pitch Filter、频谱增益、IFFT 和 overlap-add。
@@ -49,7 +51,9 @@ Denoise_lnn/
 │   ├── evaluate.py             # 浮点/QAT 效果与一致性验收
 │   ├── export_onnx.py
 │   ├── pack_thinker.py
-│   └── thinker_infer.py        # x86 Thinker 与 QAT 逐值比较
+│   ├── thinker_infer.py        # x86 Thinker 与 QAT 逐值比较
+│   └── audio_e2e.py            # 完整音频链路及试听报告
+├── native/                      # PC DSP/Thinker 回调桥接
 ├── tests/
 ├── data/                       # 本地训练数据，不提交 Git
 ├── reports/                    # 可提交的确认版基线报告
@@ -239,6 +243,54 @@ float features
 make pipeline
 ```
 
+### 7.4 完整 WAV 链路测试
+
+准备 48 kHz、单声道、16-bit PCM WAV，并指定 DSP 源码根目录与 Thinker 工具链：
+
+```bash
+export THINKER_ROOT=path/to/thinker
+export DSP_ROOT=path/to/dsp/source
+export AUDIO_INPUT=path/to/mix.wav
+make audio-e2e
+```
+
+如果有同一输入的已知参考输出，可额外做 PC/参考一致性验收：
+
+```bash
+export AUDIO_REFERENCE=path/to/reference.wav
+make audio-e2e
+```
+
+该命令真实执行：
+
+```text
+PCM16 WAV
+  → 480 样本/10 ms 分帧
+  → 高通、FFT、Pitch、DCT 与倒谱历史
+  → 42 维特征按 ONNX input_scale 量化
+  → x86 Thinker int8 推理
+  → 22 维 logits 按 output_scale 反量化并做 Sigmoid
+  → Pitch Filter、增益平滑、频带插值、IFFT、overlap-add
+  → PCM16 WAV
+```
+
+量化 scale 从 `artifacts/onnx/metadata.json` 动态读取，不使用 DSP 源码中的固定常量。特征量化采用与 Linger 导出一致的 `floor(x × scale + 0.5)`。
+
+生成物位于 `artifacts/audio/`：
+
+- `input.wav`：本次验收输入；
+- `output_denoised.wav`：Thinker 量化模型完整链路输出；
+- `reference.wav`：可选的已知参考输出；
+- `comparison.html`：可直接播放三路音频的中文对比页；
+- `input_*.png` / `output_*.png`：波形和频谱图；
+- `metrics.json`：链路、性能、饱和率、削波和参考一致性指标。
+
+可直接打开试听报告：
+
+```bash
+xdg-open artifacts/audio/comparison.html
+```
+
 ## 8. 板端集成要点
 
 板端不能假定输入 scale 为 4。每次重新训练和导出后，应从 `metadata.json` 同步以下信息：
@@ -314,7 +366,15 @@ for (int i = 0; i < 22; ++i) {
 
 ### 10.4 产品音频效果验收
 
-当前 `training.f32` 不包含原始 noisy/clean PCM，因此本工程只能完成模型 gain 和运行时一致性验收，不能据此宣称降噪效果达标。产品验收至少应增加：
+`make audio-e2e` 必须满足：
+
+- 输入/输出采样率、通道数、样本数一致；
+- 至少有一个静音以外的帧真实调用 Thinker；
+- 输出不含 NaN/Inf，输出 RMS 不低于 -70 dBFS，浮点重建结果不超出 PCM16 范围；
+- 如提供已知参考输出，PC/参考输出余弦相似度默认不低于 0.95；
+- 必须人工试听 `comparison.html` 中的输入/输出，检查语音过抑制、音量、断音、金属音和瞬态伪影。
+
+当前 `training.f32` 不包含原始 noisy/clean PCM。完整链路可以检查可播放性、降噪趋势和 PC/参考一致性，但没有 clean 真值时仍不能据此宣称 PESQ/STOI 或产品降噪效果达标。产品验收还应增加：
 
 - 独立 noisy/clean 测试集，录音级隔离；
 - 按 SNR、噪声类型、说话人、设备分桶报告；

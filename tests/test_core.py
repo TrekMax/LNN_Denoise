@@ -7,7 +7,14 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from denoise_lnn.audio import (
+    integrity_metrics,
+    pcm_comparison,
+    read_pcm16_mono,
+    write_pcm16_mono,
+)
 from denoise_lnn.data import FRAME_DIM, RNNoiseFrameDataset, make_loaders
+from denoise_lnn.host_dsp import FRAME_SIZE
 from denoise_lnn.model import DenoiseMLP, parameter_count
 from denoise_lnn.training import perceptual_gain_loss
 
@@ -46,6 +53,31 @@ class DatasetTests(unittest.TestCase):
             self.assertEqual(split["validation_frames"], 2)
             self.assertEqual(next(iter(train))[0].shape[-1], 42)
             self.assertEqual(next(iter(validation))[1].shape[-1], 22)
+
+
+class AudioTests(unittest.TestCase):
+    def test_pcm16_round_trip_and_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audio.wav"
+            samples = np.arange(-FRAME_SIZE // 2, FRAME_SIZE // 2, dtype=np.int16)
+            write_pcm16_mono(path, samples, 48000)
+            decoded, sample_rate = read_pcm16_mono(path)
+            np.testing.assert_array_equal(decoded, samples)
+            self.assertEqual(sample_rate, 48000)
+            metrics = integrity_metrics(samples, decoded, sample_rate)
+            self.assertEqual(metrics["samples"], FRAME_SIZE)
+            self.assertAlmostEqual(metrics["input_output_cosine"], 1.0)
+            self.assertAlmostEqual(metrics["rms_change_db"], 0.0)
+            comparison = pcm_comparison(samples, decoded)
+            self.assertAlmostEqual(comparison["cosine"], 1.0)
+            self.assertEqual(comparison["mae_pcm"], 0.0)
+
+    def test_rejects_wrong_sample_rate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audio.wav"
+            write_pcm16_mono(path, np.zeros(FRAME_SIZE, dtype=np.int16), 16000)
+            with self.assertRaisesRegex(ValueError, "sample rate"):
+                read_pcm16_mono(path)
 
 
 if __name__ == "__main__":
